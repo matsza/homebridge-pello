@@ -1,0 +1,116 @@
+{
+  "pluginAlias": "PelloBoiler",
+  "pluginType": "platform",
+  "singular": true,
+  "headerDisplay": "Kocioł na pellet ze sterownikiem eSterownik **Pello 4.0** — połączenie lokalne (LAN), bez chmury. Login i hasło to te same dane, którymi logujesz się do panelu WWW sterownika.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "title": "Nazwa kotła",
+        "type": "string",
+        "default": "Kocioł",
+        "required": true
+      },
+      "host": {
+        "title": "Adres IP sterownika",
+        "type": "string",
+        "placeholder": "192.168.1.50",
+        "required": true,
+        "description": "Najlepiej zarezerwuj ten adres w routerze (DHCP), żeby się nie zmieniał."
+      },
+      "username": {
+        "title": "Login",
+        "type": "string",
+        "required": true
+      },
+      "password": {
+        "title": "Hasło",
+        "type": "string",
+        "required": true,
+        "x-schema-form": {
+          "type": "password"
+        }
+      },
+      "pollInterval": {
+        "title": "Odświeżanie co (sekundy)",
+        "type": "integer",
+        "default": 30,
+        "minimum": 10,
+        "maximum": 600
+      },
+      "lowFuelThreshold": {
+        "title": "Próg „mało pelletu” (%)",
+        "type": "integer",
+        "default": 20,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "fuelAsHumidity": {
+        "title": "Pokaż % pelletu na kafelku (jako czujnik wilgotności)",
+        "type": "boolean",
+        "default": false,
+        "description": "Home nie ma czujnika poziomu paliwa — kafelek będzie w kategorii „Wilgotność”."
+      },
+      "hotWater": {
+        "title": "Termostat ciepłej wody (CWU)",
+        "type": "boolean",
+        "default": true
+      },
+      "showFuelTile": {
+        "title": "Akcesorium „Pellet”: poziom jako bateria + czujnik „Mało pelletu”",
+        "type": "boolean",
+        "default": true
+      },
+      "showAlarmSensor": {
+        "title": "Czujnik „Alarm kotła”",
+        "type": "boolean",
+        "default": true
+      },
+      "showTemperatureSensors": {
+        "title": "Czujniki temperatur (powrót, spaliny, zewnętrzna, bufor…)",
+        "type": "boolean",
+        "default": true
+      },
+      "showSummerSwitch": {
+        "title": "Przełącznik „Tryb lato”",
+        "type": "boolean",
+        "default": false,
+        "description": "W trybie lato kocioł grzeje tylko ciepłą wodę."
+      }
+    }
+  },
+  "layout": [
+    "name",
+    {
+      "type": "flex",
+      "flex-flow": "row wrap",
+      "items": [
+        "host",
+        "pollInterval"
+      ]
+    },
+    {
+      "type": "flex",
+      "flex-flow": "row wrap",
+      "items": [
+        "username",
+        "password"
+      ]
+    },
+    {
+      "type": "fieldset",
+      "title": "Akcesoria w Apple Home",
+      "expandable": true,
+      "items": [
+        "hotWater",
+        "showFuelTile",
+        "lowFuelThreshold",
+        "fuelAsHumidity",
+        "showAlarmSensor",
+        "showTemperatureSensors",
+        "showSummerSwitch"
+      ]
+    }
+  ]
+}

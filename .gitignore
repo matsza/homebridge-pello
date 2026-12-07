@@ -1,0 +1,7 @@
+node_modules/
+dist/
+test/hb/persist/
+test/hb/accessories/
+*.tgz
+test/hb/
+test/hb-e2e/
