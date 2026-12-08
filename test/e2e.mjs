@@ -19,7 +19,7 @@ writeFileSync(
   JSON.stringify({
     bridge: { name: 'Pello E2E', username: '0E:11:22:33:44:66', port: HAP, pin: PIN, bind: ['127.0.0.1'] },
     platforms: [
-      { platform: 'PelloBoiler', name: 'Kocioł', host: `127.0.0.1:${MOCK}`, username: 'test', password: 'test', pollInterval: 10, showSummerSwitch: true },
+      { platform: 'PelloBoiler', name: 'Kocioł', host: `127.0.0.1:${MOCK}`, username: 'test', password: 'test', pollInterval: 10, roomPollInterval: 30, showSummerSwitch: true },
     ],
   }),
 );
@@ -100,7 +100,7 @@ async function step(name, fn) {
 
 try {
   await run(process.execPath, ['test/mock-pello.mjs', String(MOCK)], 'atrapa');
-  await run(path.join(root, 'node_modules/.bin/homebridge'), ['-I', '-D', '-U', hbDir, '-P', root], 'Dodano akcesorium: Tryb lato');
+  await run(path.join(root, 'node_modules/.bin/homebridge'), ['-I', '-D', '-U', hbDir, '-P', root], 'Dodano akcesorium: Pokój 12');
   await sleep(1500);
   await load();
 
@@ -165,9 +165,78 @@ try {
     assert.deepEqual((await mockWrites()).filter((x) => x.tid === 'zima_lato').map((x) => x.value), ['1']);
   });
 
+  await step('pokoje: 12 termostatów, nazwy zgodne z HomeKit', async () => {
+    const rooms = accessories.flatMap((a) => a.services).filter((s) => short(s.type) === T.Thermostat)
+      .map((s) => s.characteristics.find((c) => short(c.type) === T.ConfiguredName)?.value)
+      .filter((n) => n !== 'Kocioł' && n !== 'Ciepła woda');
+    assert.equal(rooms.length, 12, rooms.join(', '));
+    assert.ok(rooms.includes('Łazienka góra'), 'nawiasy usunięte z nazwy');
+  });
+
+  await step('pokój z czujnikiem: temperatura z czujnika, zadana, grzeje, wilgotność, bateria', async () => {
+    const p = find(T.Thermostat, 'Pokój 1');
+    assert.equal(p.val(T.CurTemp), 21.4);
+    assert.equal(p.val(T.TgtTemp), 22);
+    assert.equal(p.ch(T.TgtTemp).minValue, 10);
+    assert.equal(p.ch(T.TgtTemp).maxValue, 40);
+    assert.equal(p.val(T.CurHC), 1, 'zawór otwarty 40% → grzeje');
+    assert.equal(p.val(T.TgtHC), 3, 'programator → tryb Auto');
+    assert.deepEqual(p.ch(T.TgtHC)['valid-values'], [1, 3]);
+    assert.equal(p.val(T.Humidity_), 56);
+    const s = find(T.Thermostat, 'Pokój 4');
+    const b = accessories.find((a) => a.aid === s.aid).services.find((x) => short(x.type) === T.Battery);
+    assert.equal(b.characteristics.find((c) => short(c.type) === T.BatteryLevel).value, 73, 'najsłabsza: głowica 73%');
+  });
+
+  await step('pokój bez czujnika: temperatura z głowicy, bez wilgotności', async () => {
+    const j = find(T.Thermostat, 'Łazienka góra');
+    assert.equal(j.val(T.CurTemp), 22);
+    assert.equal(j.ch(T.Humidity_), undefined);
+    assert.equal(j.val(T.CurHC), 1, 'zawór 4% → grzeje');
+    assert.equal(find(T.Thermostat, 'Pokój 11').val(T.CurHC), 0, 'zawór 0% → nie grzeje');
+  });
+
+  await step('pokój: zmiana temperatury → komfortowa+ (t_hi), potem przełączenie na nią (tryb ręczny)', async () => {
+    const p = find(T.Thermostat, 'Pokój 1'); // programator: komfortowa 22,0
+    await hap('PUT', '/characteristics', { characteristics: [{ aid: p.aid, iid: p.iid(T.TgtTemp), value: 23 }] });
+    const q = find(T.Thermostat, 'Pokój 3'); // programator: obniżona 21,0
+    await hap('PUT', '/characteristics', { characteristics: [{ aid: q.aid, iid: q.iid(T.TgtTemp), value: 20.46 }] });
+    assert.equal((await read(p, T.TgtHC)).value, 1, 'od razu tryb ręczny (Ogrzewanie)');
+    await sleep(2500);
+    const w = (await mockWrites()).filter((x) => x.vid >= 100).map((x) => `${x.vid}@${x.tid}=${x.value}`);
+    assert.deepEqual(w.filter((x) => x.startsWith('100@')), ['100@t_hi=23', '100@temp_pre=3'], 'najpierw wartość, potem przełączenie');
+    assert.deepEqual(w.filter((x) => x.startsWith('102@')), ['102@t_hi=20.5', '102@temp_pre=3']);
+    assert.equal((await read(p, T.TgtTemp)).value, 23);
+  });
+
+  await step('pokój: tryb Auto → powrót do temperatury sprzed trybu ręcznego (obniżona)', async () => {
+    const q = find(T.Thermostat, 'Pokój 3');
+    await hap('PUT', '/characteristics', { characteristics: [{ aid: q.aid, iid: q.iid(T.TgtHC), value: 3 }] });
+    await sleep(2500);
+    const w = (await mockWrites()).filter((x) => x.vid === 102).map((x) => `${x.tid}=${x.value}`);
+    assert.deepEqual(w, ['t_hi=20.5', 'temp_pre=3', 'temp_pre=1']);
+    assert.equal((await read(q, T.TgtHC)).value, 3);
+    assert.equal((await read(q, T.TgtTemp)).value, 21, 'zadana wg programatora');
+  });
+
+  await step('programator kończy tryb ręczny → wpis w logu; słaba bateria głowicy → ostrzeżenie', async () => {
+    await mockSet('100@temp_pre=2&24@bat=15');
+    await sleep(31000);
+    assert.ok(logs.join('').includes('Pokój 1: wybrana temperatura zmieniona poza Home: komfortowa+ → komfortowa — tryb ręczny zakończony'));
+    const p = find(T.Thermostat, 'Pokój 1');
+    assert.equal((await read(p, T.TgtHC)).value, 3, 'znów Auto');
+    const s = find(T.Thermostat, 'Pokój 4');
+    const b = accessories.find((a) => a.aid === s.aid).services.find((x) => short(x.type) === T.Battery);
+    const low = b.characteristics.find((c) => short(c.type) === T.LowBattery);
+    const r = await hap('GET', `/characteristics?id=${s.aid}.${low.iid}`);
+    assert.equal(r.json.characteristics[0].value, 1);
+  });
+
   await step('tylko dozwolone rejestry były zapisywane', async () => {
-    const tids = new Set((await mockWrites()).map((x) => x.tid));
-    for (const t of tids) assert.ok(['kot_tzad', 'cwu_tzad', 'cwu_state', 'zima_lato'].includes(t), t);
+    for (const w of await mockWrites()) {
+      const ok = w.vid === 0 ? ['kot_tzad', 'cwu_tzad', 'cwu_state', 'zima_lato'].includes(w.tid) : w.vid >= 100 && (w.tid === 't_hi' || (w.tid === 'temp_pre' && ['1', '2', '3'].includes(w.value)));
+      assert.ok(ok, `${w.vid}@${w.tid}`);
+    }
   });
 
   await step('mało pelletu (12%) + alarm „otwarte drzwi” → powiadomienia, w logu ALARM', async () => {

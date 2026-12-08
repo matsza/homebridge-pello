@@ -77,6 +77,26 @@
         "type": "boolean",
         "default": false,
         "description": "W trybie lato kocioł grzeje tylko ciepłą wodę."
+      },
+      "rooms": {
+        "title": "Pokoje z głowicami BERO jako termostaty",
+        "type": "boolean",
+        "default": true,
+        "description": "Temperatura z czujnika pokojowego (a gdy go nie ma — z głowicy), zmiana temperatury zadanej, wilgotność i baterie."
+      },
+      "roomPollInterval": {
+        "title": "Odświeżanie pokoi co (sekundy)",
+        "type": "integer",
+        "default": 60,
+        "minimum": 30,
+        "maximum": 600
+      },
+      "lowBatteryThreshold": {
+        "title": "Próg słabej baterii głowic i czujników (%)",
+        "type": "integer",
+        "default": 20,
+        "minimum": 0,
+        "maximum": 100
       }
     }
   },
@@ -110,6 +130,16 @@
         "showAlarmSensor",
         "showTemperatureSensors",
         "showSummerSwitch"
+      ]
+    },
+    {
+      "type": "fieldset",
+      "title": "Pokoje (głowice BERO)",
+      "expandable": true,
+      "items": [
+        "rooms",
+        "roomPollInterval",
+        "lowBatteryThreshold"
       ]
     }
   ]

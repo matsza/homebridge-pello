@@ -68,16 +68,31 @@ export class PelloClient {
     };
   }
 
-  /** Zapis jednego rejestru. Rzuca PelloError, gdy sterownik nie potwierdzi zapisu. */
-  async writeRegister(tid: string, value: string | number): Promise<void> {
-    if (!/^[a-z0-9_]+$/i.test(tid)) {
-      throw new PelloError(`Nieprawidłowa nazwa rejestru: ${tid}`);
+  /**
+   * Odczyt rejestrów dowolnych urządzeń (pokoje, głowice, czujniki BERO) zapytaniami
+   * `getregister.cgi?vid@tid&vid@tid…`. Zwraca mapę „vid@tid” → wartość; rejestry bez aktualnych
+   * danych (np. czujnik bez baterii — status „outdated_data”) są pomijane.
+   */
+  async readRegisters(keys: Array<[number, string]>, chunk = 40): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    for (let i = 0; i < keys.length; i += chunk) {
+      const part = keys.slice(i, i + chunk);
+      for (const [vid, tid] of part) checkKey(vid, tid);
+      const query = part.map(([vid, tid]) => `${vid}@${tid}`).join('&');
+      const xml = await this.get(`/getregister.cgi?${query}`);
+      for (const [k, v] of parseRegisters(xml)) out.set(k, v);
     }
+    return out;
+  }
+
+  /** Zapis jednego rejestru (domyślnie sterownika, vid 0). Rzuca PelloError, gdy sterownik nie potwierdzi zapisu. */
+  async writeRegister(tid: string, value: string | number, vid = 0): Promise<void> {
+    checkKey(vid, tid);
     const v = encodeURIComponent(String(value));
-    const xml = await this.get(`/setregister.cgi?device=0&${tid}=${v}`);
+    const xml = await this.get(`/setregister.cgi?device=${vid}&${tid}=${v}`);
     const status = parseSetRegisterStatus(xml, tid);
     if (status !== 'ok') {
-      throw new PelloError(`Sterownik odrzucił zapis ${tid}=${value} (status: ${status ?? 'brak'}).`);
+      throw new PelloError(`Sterownik odrzucił zapis ${vid ? vid + '@' : ''}${tid}=${value} (status: ${status ?? 'brak'}).`);
     }
   }
 
@@ -130,6 +145,32 @@ export function parseSyncValues(text: string): PelloValues {
       value = raw;
     }
     out[key] = value;
+  }
+  return out;
+}
+
+function checkKey(vid: number, tid: string): void {
+  if (!Number.isInteger(vid) || vid < 0 || vid > 255 || !/^[a-z0-9_]+$/i.test(tid)) {
+    throw new PelloError(`Nieprawidłowa nazwa rejestru: ${tid}`);
+  }
+}
+
+/** Parsuje odpowiedź getregister.cgi do mapy „vid@tid” → wartość (bez rejestrów ze statusem błędu). */
+export function parseRegisters(xml: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const m of xml.matchAll(/<reg\b([^>]*)\/?>/g)) {
+    const attrs = m[1];
+    const vid = attrs.match(/\bvid="(\d+)"/)?.[1];
+    const tid = attrs.match(/\btid="([^"]+)"/)?.[1];
+    const v = attrs.match(/\bv="([^"]*)"/)?.[1];
+    if (vid === undefined || !tid || v === undefined || /\bstatus="/.test(attrs)) continue;
+    let value: string;
+    try {
+      value = decodeURIComponent(v.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>'));
+    } catch {
+      value = v;
+    }
+    out.set(`${vid}@${tid}`, value);
   }
   return out;
 }

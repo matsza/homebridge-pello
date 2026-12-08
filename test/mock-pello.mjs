@@ -21,7 +21,17 @@ for (const part of raw.split(';')) {
   values.set(k, part.slice(i + 1));
 }
 const info = readFileSync(path.join(dir, 'fixtures/info.xml'), 'utf8');
+// Urządzenia BERO (pokoje, głowice, czujniki): „vid@tid” → wartość. Brak klucza = brak aktualnych danych.
+const bero = new Map(Object.entries(JSON.parse(readFileSync(path.join(dir, 'fixtures/bero.json'), 'utf8'))));
 export const writes = [];
+
+function resolve(key, defaultVid) {
+  const i = key.indexOf('@');
+  return i > 0 ? [Number(key.slice(0, i)), key.slice(i + 1)] : [defaultVid, key];
+}
+const getReg = (vid, tid) => (vid === 0 ? values.get(tid) : bero.get(`${vid}@${tid}`));
+const setReg = (vid, tid, v) => (vid === 0 ? values.set(tid, v) : bero.set(`${vid}@${tid}`, v));
+const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
 function syncText() {
   return order.map(([k]) => (values.has(k) ? `${k}:${values.get(k)}` : k)).join(';') + '\n';
@@ -30,7 +40,11 @@ function syncText() {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/__set') {
-    for (const [k, v] of url.searchParams) values.set(k, v);
+    for (const [k, v] of url.searchParams) {
+      const [vid, tid] = resolve(k, 0);
+      if (v === '__brak') bero.delete(`${vid}@${tid}`);
+      else setReg(vid, tid, v);
+    }
     res.end('ok');
     return;
   }
@@ -50,18 +64,32 @@ const server = http.createServer((req, res) => {
   } else if (url.pathname === '/info.cgi') {
     res.writeHead(200, { 'Content-Type': 'text/xml' });
     res.end(info);
+  } else if (url.pathname === '/getregister.cgi') {
+    // Jak prawdziwy sterownik: „device=N” ustawia domyślne urządzenie, „vid@tid” wskazuje dowolne.
+    let dev = 0;
+    const regs = [];
+    for (const [k] of url.searchParams) {
+      if (k === 'device') { dev = Number(url.searchParams.get('device')); continue; }
+      const [vid, tid] = resolve(k, dev);
+      const v = getReg(vid, tid);
+      regs.push(v === undefined ? `<reg vid="${vid}" tid="${tid}" status="outdated_data"/>` : `<reg vid="${vid}" tid="${tid}" v="${xmlEsc(encodeURIComponent(v))}"/>`);
+    }
+    res.writeHead(200, { 'Content-Type': 'text/xml' });
+    res.end(`<cmd status="ok"><device id="${dev}">${regs.join('')}</device></cmd>`);
   } else if (url.pathname === '/setregister.cgi') {
+    const dev = Number(url.searchParams.get('device') ?? 0);
     const regs = [];
     for (const [k, v] of url.searchParams) {
       if (k === 'device') continue;
-      const ok = values.has(k);
-      if (ok) values.set(k, v);
-      writes.push({ tid: k, value: v, ok });
-      console.log(`[atrapa] zapis ${k}=${v} ${ok ? 'OK' : 'NIEZNANY REJESTR'}`);
-      regs.push(`<reg vid="0" tid="${k}" status="${ok ? 'ok' : 'error'}"/>`);
+      const [vid, tid] = resolve(k, dev);
+      const ok = getReg(vid, tid) !== undefined;
+      if (ok) setReg(vid, tid, v);
+      writes.push({ vid, tid, value: v, ok });
+      console.log(`[atrapa] zapis ${vid}@${tid}=${v} ${ok ? 'OK' : 'NIEZNANY REJESTR'}`);
+      regs.push(`<reg vid="${vid}" tid="${tid}" v="${xmlEsc(v)}" status="${ok ? 'ok' : 'error'}"/>`);
     }
     res.writeHead(200, { 'Content-Type': 'text/xml' });
-    res.end(`<cmd status="ok"><device id="0">${regs.join('')}</device></cmd>`);
+    res.end(`<cmd status="ok"><device id="${dev}">${regs.join('')}</device></cmd>`);
   } else {
     res.writeHead(404);
     res.end();

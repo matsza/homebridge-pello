@@ -1,7 +1,7 @@
 {
   "name": "homebridge-pello",
   "displayName": "Pello (eSterownik)",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Homebridge plugin for eSterownik Pello 4.0 pellet boiler controllers (local LAN API): boiler and hot-water thermostats, temperatures, pellet level and alarms.",
   "license": "MIT",
   "author": "Mateusz Szafarczyk",

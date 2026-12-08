@@ -17,6 +17,42 @@ export interface PelloPlatformConfig {
   showAlarmSensor?: boolean;
   showTemperatureSensors?: boolean;
   showSummerSwitch?: boolean;
+  /** Pokoje BERO (głowice + czujniki pokojowe) jako termostaty. */
+  rooms?: boolean;
+  /** Co ile sekund odpytywać pokoje (min. 30). */
+  roomPollInterval?: number;
+  /** Próg słabej baterii głowic i czujników (%). */
+  lowBatteryThreshold?: number;
+}
+
+/** Numery urządzeń BERO w sterowniku: pokoje 100–119, głowice 21–70; czujnik pokoju n (0–19) ma numer n+1. */
+export const ROOM_VID_FIRST = 100;
+export const ROOM_VID_LAST = 119;
+export const VALVE_VID_FIRST = 21;
+export const VALVE_VID_LAST = 70;
+
+/** Zakres temperatur pokojowych w sterowniku (t_lo / t_norm / t_hi). */
+export const ROOM_TEMP = { min: 10, max: 40, step: 0.1 } as const;
+
+/** Wybrana temperatura pokoju (temp_pre). */
+export const PRESET_NAMES: Record<number, string> = { 0: 'minimalna', 1: 'obniżona', 2: 'komfortowa', 3: 'komfortowa+' };
+
+/**
+ * Tryb ręczny z Home: pokój przełączany na „komfortową+” (temp_pre = 3), a zmiana temperatury w Home
+ * zmienia tylko komfortową+ (t_hi). Obniżona i komfortowa należą do programatora i nie są zmieniane.
+ */
+export const MANUAL_PRESET = 3;
+
+export interface RoomInfo {
+  /** Numer urządzenia pokoju (100–119). */
+  vid: number;
+  /** Numer pokoju 0–19. */
+  idx: number;
+  name: string;
+  /** Numer czujnika pokojowego (idx + 1). Pokój może go nie mieć — wtedy temperatura z głowic. */
+  sensorVid: number;
+  /** Numery głowic przypisanych do pokoju. */
+  valves: number[];
 }
 
 /** Rejestry, które wtyczka w ogóle może zapisywać — z zakresami ze sterownika (config/hardware.xml). */

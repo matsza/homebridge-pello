@@ -13,6 +13,14 @@ import type {
 import { num, PelloClient, PelloError, PelloInfo, PelloValues } from './client';
 import {
   ALARMS,
+  MANUAL_PRESET,
+  PRESET_NAMES,
+  ROOM_TEMP,
+  ROOM_VID_FIRST,
+  ROOM_VID_LAST,
+  RoomInfo,
+  VALVE_VID_FIRST,
+  VALVE_VID_LAST,
   BURNER_STATUS,
   PelloPlatformConfig,
   PLATFORM_NAME,
@@ -48,8 +56,19 @@ export class PelloPlatform implements DynamicPlatformPlugin {
   private lastError?: string;
   private pollTimer?: NodeJS.Timeout;
 
-  /** Zapisy czekające na wysłanie (debounce suwaków w Home) i te, których sterownik jeszcze nie pokazał. */
-  private readonly pending = new Map<WritableRegister, { value: number; timer?: NodeJS.Timeout; until: number }>();
+  /** Pokoje BERO (głowice + czujniki) wykryte przy starcie i ich ostatni odczyt („vid@tid” → wartość). */
+  private rooms: RoomInfo[] = [];
+  private roomValues = new Map<string, string>();
+  private lastRoomsOk = 0;
+  private lastRoomsError?: string;
+  private roomTimer?: NodeJS.Timeout;
+  /** Temperatura wybrana przez programator przed przejściem pokoju w tryb ręczny (do powrotu w trybie Auto). */
+  private readonly roomSchedulePre = new Map<number, number>();
+  /** Ostatnio odczytana wybrana temperatura pokoju — do logowania zmian dokonanych przez programator. */
+  private readonly lastPre = new Map<number, number>();
+
+  /** Zapisy czekające na wysłanie (debounce suwaków w Home) i te, których sterownik jeszcze nie pokazał. Klucz „vid@tid”. */
+  private readonly pending = new Map<string, { value: number; timer?: NodeJS.Timeout; until: number }>();
 
   constructor(
     private readonly log: Logging,
@@ -73,6 +92,9 @@ export class PelloPlatform implements DynamicPlatformPlugin {
       showAlarmSensor: c.showAlarmSensor ?? true,
       showTemperatureSensors: c.showTemperatureSensors ?? true,
       showSummerSwitch: c.showSummerSwitch ?? false,
+      rooms: c.rooms ?? true,
+      roomPollInterval: Math.max(30, Number(c.roomPollInterval ?? 60)),
+      lowBatteryThreshold: Math.min(100, Math.max(0, Number(c.lowBatteryThreshold ?? 20))),
     };
 
     if (!this.cfg.host || !this.cfg.username || !this.cfg.password) {
@@ -84,6 +106,7 @@ export class PelloPlatform implements DynamicPlatformPlugin {
     api.on('didFinishLaunching', () => void this.start());
     api.on('shutdown', () => {
       if (this.pollTimer) clearInterval(this.pollTimer);
+      if (this.roomTimer) clearInterval(this.roomTimer);
       for (const p of this.pending.values()) if (p.timer) clearTimeout(p.timer);
     });
   }
@@ -106,6 +129,10 @@ export class PelloPlatform implements DynamicPlatformPlugin {
       this.log.warn(`Nie udało się odczytać informacji o sterowniku: ${msg(e)}`);
     }
     await this.poll();
+    if (this.cfg.rooms) {
+      await this.discoverRooms();
+      if (this.rooms.length) await this.pollRooms();
+    }
 
     const id = info.serialNumber ?? this.cfg.host;
     const defs = this.buildDefinitions();
@@ -139,6 +166,79 @@ export class PelloPlatform implements DynamicPlatformPlugin {
 
     this.refreshAll();
     this.pollTimer = setInterval(() => void this.poll().then(() => this.refreshAll()), this.cfg.pollInterval * 1000);
+    if (this.rooms.length) {
+      this.roomTimer = setInterval(() => void this.pollRooms().then(() => this.refreshAll()), this.cfg.roomPollInterval * 1000);
+    }
+  }
+
+  // ───────────────────────────── pokoje BERO ─────────────────────────────
+
+  /** Pokoje: vid 100–119; głowice: vid 21–70 (rejestr room_id); czujnik pokoju: vid = numer pokoju + 1. */
+  private async discoverRooms(): Promise<void> {
+    try {
+      const keys: Array<[number, string]> = [];
+      for (let vid = ROOM_VID_FIRST; vid <= ROOM_VID_LAST; vid++) keys.push([vid, 'name'], [vid, 'enable']);
+      for (let vid = VALVE_VID_FIRST; vid <= VALVE_VID_LAST; vid++) keys.push([vid, 'room_id'], [vid, 'bat']);
+      const r = await this.client!.readRegisters(keys);
+      const rooms: RoomInfo[] = [];
+      for (let vid = ROOM_VID_FIRST; vid <= ROOM_VID_LAST; vid++) {
+        const name = (r.get(`${vid}@name`) ?? '').trim();
+        const enable = r.get(`${vid}@enable`);
+        if (!name || enable === undefined || enable === '255') continue;
+        const idx = vid - ROOM_VID_FIRST;
+        const valves: number[] = [];
+        for (let v = VALVE_VID_FIRST; v <= VALVE_VID_LAST; v++) {
+          // Niesparowana głowica nie ma baterii (brak aktualnych danych).
+          if (r.get(`${v}@room_id`) === String(idx) && r.has(`${v}@bat`)) valves.push(v);
+        }
+        rooms.push({ vid, idx, name: homeKitName(name), sensorVid: idx + 1, valves });
+      }
+      this.rooms = rooms;
+      if (rooms.length) {
+        this.log.info(`Pokoje BERO: ${rooms.map((p) => `${p.name} (głowic: ${p.valves.length})`).join(', ')}`);
+      }
+    } catch (e) {
+      this.log.warn(`Nie udało się odczytać pokoi BERO: ${msg(e)}`);
+    }
+  }
+
+  private async pollRooms(): Promise<void> {
+    const keys: Array<[number, string]> = [];
+    for (const room of this.rooms) {
+      for (const t of ['temp', 'temp_pre', 't_lo', 't_norm', 't_hi', 'heat']) keys.push([room.vid, t]);
+      for (const t of ['temp', 'rh', 'bat']) keys.push([room.sensorVid, t]);
+      for (const v of room.valves) for (const t of ['vpos', 'vtemp', 'bat']) keys.push([v, t]);
+    }
+    try {
+      this.roomValues = await this.client!.readRegisters(keys);
+      this.lastRoomsOk = Date.now();
+      this.logPresetChanges();
+      if (this.lastRoomsError) {
+        this.log.info('Odczyt pokoi przywrócony.');
+        this.lastRoomsError = undefined;
+      }
+    } catch (e) {
+      const m = `Pokoje: ${msg(e)}`;
+      if (m !== this.lastRoomsError) this.log.warn(m);
+      this.lastRoomsError = m;
+    }
+  }
+
+  /** Loguje zmiany wybranej temperatury, których nie zleciła wtyczka (programator, panel, aplikacja eSterownik). */
+  private logPresetChanges(): void {
+    for (const room of this.rooms) {
+      const pre = this.confirmed(room.vid, 'temp_pre');
+      if (pre === undefined) continue;
+      const before = this.lastPre.get(room.vid);
+      this.lastPre.set(room.vid, pre);
+      if (before === undefined || before === pre || this.pending.has(`${room.vid}@temp_pre`)) continue;
+      const how = before === MANUAL_PRESET ? ' — tryb ręczny zakończony' : '';
+      this.log.info(`${room.name}: wybrana temperatura zmieniona poza Home: ${PRESET_NAMES[before] ?? before} → ${PRESET_NAMES[pre] ?? pre}${how}`);
+    }
+  }
+
+  private get roomsOnline(): boolean {
+    return this.roomValues.size > 0 && Date.now() - this.lastRoomsOk < (this.cfg.roomPollInterval * 3 + 30) * 1000;
   }
 
   private async poll(): Promise<void> {
@@ -173,11 +273,25 @@ export class PelloPlatform implements DynamicPlatformPlugin {
     return !!this.values && Date.now() - this.lastOk < (this.cfg.pollInterval * 3 + 30) * 1000;
   }
 
-  /** Wartość rejestru z uwzględnieniem zapisu, który jeszcze nie dotarł / nie pokazał się w sterowniku. */
+  /** Wartość rejestru sterownika z uwzględnieniem zapisu, który jeszcze nie dotarł / nie pokazał się w sterowniku. */
   private reg(tid: string): number | undefined {
-    const p = this.pending.get(tid as WritableRegister);
+    return this.regOf(0, tid);
+  }
+
+  /** Jak reg(), dla dowolnego urządzenia (vid 0 = sterownik, pozostałe = pokoje, głowice, czujniki). */
+  private regOf(vid: number, tid: string): number | undefined {
+    const p = this.pending.get(`${vid}@${tid}`);
     if (p && Date.now() < p.until) return p.value;
-    return num(this.values, tid);
+    return this.confirmed(vid, tid);
+  }
+
+  /** Wartość, którą sterownik faktycznie zgłosił w ostatnim odczycie. */
+  private confirmed(vid: number, tid: string): number | undefined {
+    if (vid === 0) return num(this.values, tid);
+    const raw = this.roomValues.get(`${vid}@${tid}`);
+    if (raw === undefined || raw.trim() === '') return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
   }
 
   private requireOnline(): void {
@@ -188,37 +302,69 @@ export class PelloPlatform implements DynamicPlatformPlugin {
 
   // ───────────────────────────── zapis ─────────────────────────────
 
-  private queueWrite(tid: WritableRegister, requested: number, after?: () => void): void {
+  private queueWrite(tid: WritableRegister, requested: number): void {
     this.requireOnline();
-    const value = sanitize(tid, requested);
-    const prev = this.pending.get(tid);
-    if (prev?.timer) clearTimeout(prev.timer);
-    const entry = { value, until: Date.now() + 60_000, timer: undefined as NodeJS.Timeout | undefined };
-    entry.timer = setTimeout(() => void this.flushWrite(tid, value, after), WRITE_DEBOUNCE_MS);
-    this.pending.set(tid, entry);
+    this.schedule(0, tid, sanitize(tid, requested), describe(tid));
   }
 
-  private async flushWrite(tid: WritableRegister, value: number, after?: () => void): Promise<void> {
-    const entry = this.pending.get(tid);
+  /** Zmiana temperatury pokoju z Home: nowa komfortowa+ (t_hi) i przełączenie pokoju na nią (tryb ręczny). */
+  private queueRoomManual(room: RoomInfo, requested: number): void {
+    if (!this.roomsOnline) throw this.commError();
+    this.schedule(room.vid, 't_hi', sanitizeRoomTemp(requested), `${room.name}: temperaturę ręczną (komfortowa+)`);
+    this.enterManual(room);
+  }
+
+  /** Tryb ręczny: pokój na komfortowej+. Zapamiętuje temperaturę wybraną wcześniej przez programator. */
+  private enterManual(room: RoomInfo): void {
+    if (!this.roomsOnline) throw this.commError();
+    const pre = this.regOf(room.vid, 'temp_pre');
+    if (pre !== undefined && pre !== MANUAL_PRESET) this.roomSchedulePre.set(room.vid, pre);
+    // Planowane zawsze po t_hi (ten sam czas opóźnienia), więc sterownik dostaje najpierw nową wartość, potem przełączenie.
+    this.schedule(room.vid, 'temp_pre', MANUAL_PRESET, `${room.name}: tryb ręczny (komfortowa+)`);
+  }
+
+  /** Tryb Auto: powrót do temperatury, którą pokój miał przed trybem ręcznym (domyślnie komfortowa). */
+  private leaveManual(room: RoomInfo): void {
+    if (!this.roomsOnline) throw this.commError();
+    if (this.regOf(room.vid, 'temp_pre') !== MANUAL_PRESET) return;
+    const back = this.roomSchedulePre.get(room.vid) ?? 2;
+    this.schedule(room.vid, 'temp_pre', back, `${room.name}: powrót do programatora (${PRESET_NAMES[back]})`);
+  }
+
+  private schedule(vid: number, tid: string, value: number, label: string): void {
+    const key = `${vid}@${tid}`;
+    const prev = this.pending.get(key);
+    if (prev?.timer) clearTimeout(prev.timer);
+    const entry = { value, until: Date.now() + 120_000, timer: undefined as NodeJS.Timeout | undefined };
+    entry.timer = setTimeout(() => void this.flushWrite(vid, tid, value, label), WRITE_DEBOUNCE_MS);
+    this.pending.set(key, entry);
+  }
+
+  private async flushWrite(vid: number, tid: string, value: number, label: string): Promise<void> {
+    const key = `${vid}@${tid}`;
+    const entry = this.pending.get(key);
     if (entry) entry.timer = undefined;
-    if (num(this.values, tid) === value) {
-      this.pending.delete(tid);
+    // Usuwa wpis tylko, jeśli to nadal ten sam zapis — nowszy (zlecony w międzyczasie) zostaje.
+    const settle = () => {
+      if (entry && this.pending.get(key) === entry) this.pending.delete(key);
+    };
+    if (this.confirmed(vid, tid) === value) {
+      settle();
       return;
     }
     try {
-      await this.client!.writeRegister(tid, value);
-      this.log.info(`Ustawiono ${describe(tid)}: ${value}`);
-      after?.();
+      await this.client!.writeRegister(tid, value, vid);
+      this.log.info(`Ustawiono ${label}: ${value}`);
       // Potwierdzenie: odczyt po chwili; dopóki sterownik nie pokaże nowej wartości, trzymamy ją lokalnie.
       setTimeout(() => {
-        void this.poll().then(() => {
-          if (num(this.values, tid) === value) this.pending.delete(tid);
+        void (vid === 0 ? this.poll() : this.pollRooms()).then(() => {
+          if (this.confirmed(vid, tid) === value) settle();
           this.refreshAll();
         });
       }, 2500);
     } catch (e) {
-      this.log.error(`Nie udało się ustawić ${describe(tid)} na ${value}: ${msg(e)}`);
-      this.pending.delete(tid);
+      this.log.error(`Nie udało się ustawić ${label} na ${value}: ${msg(e)}`);
+      settle();
       this.refreshAll();
     }
   }
@@ -235,6 +381,7 @@ export class PelloPlatform implements DynamicPlatformPlugin {
       if (d) defs.push(d);
     }
     if (this.cfg.showSummerSwitch) defs.push(this.summerDef());
+    for (const room of this.rooms) defs.push(this.roomDef(room));
     return defs;
   }
 
@@ -452,6 +599,119 @@ export class PelloPlatform implements DynamicPlatformPlugin {
     };
   }
 
+  /**
+   * Pokój BERO: termostat z temperaturą z czujnika pokojowego (gdy go nie ma — średnia z głowic),
+   * temperaturą zadaną (ta z trzech nastaw, która teraz obowiązuje), stanem grzania (zawór otwarty),
+   * wilgotnością z czujnika i baterią (najsłabsza z głowic i czujnika).
+   */
+  private roomDef(room: RoomInfo): AccessoryDef {
+    const C = this.Characteristic;
+    const S = this.Service;
+    const hasHumidity = this.confirmed(room.sensorVid, 'rh') !== undefined;
+    return {
+      key: `room-${room.idx}`,
+      name: room.name,
+      setup: (acc) => {
+        const t = this.service(acc, S.Thermostat, room.name);
+        t.getCharacteristic(C.CurrentTemperature)
+          .setProps({ minValue: -20, maxValue: 60, minStep: 0.1 })
+          .onGet(() => this.roomGet(() => this.roomTemp(room)));
+        prime(t.getCharacteristic(C.TargetTemperature), clampTo(this.roomTarget(room), ROOM_TEMP) ?? 21)
+          .setProps({ minValue: ROOM_TEMP.min, maxValue: ROOM_TEMP.max, minStep: ROOM_TEMP.step })
+          .onGet(() => this.roomGet(() => clampTo(this.roomTarget(room), ROOM_TEMP)))
+          .onSet((v) => this.queueRoomManual(room, Number(v)));
+        // Ogrzewanie = tryb ręczny (komfortowa+), Auto = programator.
+        prime(t.getCharacteristic(C.TargetHeatingCoolingState), C.TargetHeatingCoolingState.AUTO)
+          .setProps({ validValues: [C.TargetHeatingCoolingState.HEAT, C.TargetHeatingCoolingState.AUTO] })
+          .onGet(() => this.roomGet(() => this.roomMode(room)))
+          .onSet((v) => (Number(v) === C.TargetHeatingCoolingState.HEAT ? this.enterManual(room) : this.leaveManual(room)));
+        const saved = Number((acc.context as { schedulePre?: number }).schedulePre);
+        if (Number.isInteger(saved) && saved !== MANUAL_PRESET) this.roomSchedulePre.set(room.vid, saved);
+        t.getCharacteristic(C.CurrentHeatingCoolingState).onGet(() => this.roomGet(() => this.roomHeating(room)));
+        t.getCharacteristic(C.TemperatureDisplayUnits).setProps({ validValues: [C.TemperatureDisplayUnits.CELSIUS] }).onGet(() => C.TemperatureDisplayUnits.CELSIUS);
+        if (hasHumidity) {
+          if (!t.testCharacteristic(C.CurrentRelativeHumidity)) t.addOptionalCharacteristic(C.CurrentRelativeHumidity);
+          t.getCharacteristic(C.CurrentRelativeHumidity).onGet(() => this.roomGet(() => this.roomHumidity(room)));
+        } else if (t.testCharacteristic(C.CurrentRelativeHumidity)) {
+          t.removeCharacteristic(t.getCharacteristic(C.CurrentRelativeHumidity));
+        }
+        const b = this.service(acc, S.Battery, `${room.name} bateria`);
+        b.getCharacteristic(C.BatteryLevel).onGet(() => this.roomGet(() => this.roomBattery(room)));
+        b.getCharacteristic(C.StatusLowBattery).onGet(() => this.roomGet(() => this.roomLowBattery(room)));
+        b.getCharacteristic(C.ChargingState).onGet(() => C.ChargingState.NOT_CHARGEABLE);
+        t.setPrimaryService(true);
+      },
+      update: (acc) => {
+        const t = acc.getService(S.Thermostat)!;
+        const b = acc.getService(S.Battery)!;
+        if (!this.roomsOnline) {
+          t.updateCharacteristic(C.CurrentTemperature, this.commError());
+          return;
+        }
+        const cur = this.roomTemp(room);
+        if (cur === undefined) t.updateCharacteristic(C.CurrentTemperature, this.commError());
+        else t.updateCharacteristic(C.CurrentTemperature, cur);
+        setIf(t, C.TargetTemperature, clampTo(this.roomTarget(room), ROOM_TEMP));
+        setIf(t, C.TargetHeatingCoolingState, this.roomMode(room));
+        t.updateCharacteristic(C.CurrentHeatingCoolingState, this.roomHeating(room));
+        (acc.context as { schedulePre?: number }).schedulePre = this.roomSchedulePre.get(room.vid);
+        if (hasHumidity) setIf(t, C.CurrentRelativeHumidity, this.roomHumidity(room));
+        setIf(b, C.BatteryLevel, this.roomBattery(room));
+        b.updateCharacteristic(C.StatusLowBattery, this.roomLowBattery(room));
+      },
+    };
+  }
+
+  private roomGet<T extends CharacteristicValue>(fn: () => T | undefined): T {
+    if (!this.roomsOnline) throw this.commError();
+    const v = fn();
+    if (v === undefined) throw this.commError();
+    return v;
+  }
+
+  private roomTemp(room: RoomInfo): number | undefined {
+    const sensor = this.confirmed(room.sensorVid, 'temp');
+    if (sensor !== undefined) return round1(sensor);
+    const heads = room.valves.map((v) => this.confirmed(v, 'vtemp')).filter((x): x is number => x !== undefined);
+    return heads.length ? round1(heads.reduce((a, b) => a + b, 0) / heads.length) : undefined;
+  }
+
+  /** Temperatura zadana: w trybie ręcznym komfortowa+ (z zapisem w toku), inaczej ta, którą wybrał programator. */
+  private roomTarget(room: RoomInfo): number | undefined {
+    return this.regOf(room.vid, 'temp_pre') === MANUAL_PRESET ? this.regOf(room.vid, 't_hi') : this.confirmed(room.vid, 'temp');
+  }
+
+  private roomMode(room: RoomInfo): number | undefined {
+    const C = this.Characteristic;
+    const pre = this.regOf(room.vid, 'temp_pre');
+    if (pre === undefined) return undefined;
+    return pre === MANUAL_PRESET ? C.TargetHeatingCoolingState.HEAT : C.TargetHeatingCoolingState.AUTO;
+  }
+
+  private roomHeating(room: RoomInfo): number {
+    const C = this.Characteristic;
+    const open = room.valves.some((v) => (this.confirmed(v, 'vpos') ?? 0) > 0);
+    return open ? C.CurrentHeatingCoolingState.HEAT : C.CurrentHeatingCoolingState.OFF;
+  }
+
+  private roomHumidity(room: RoomInfo): number | undefined {
+    const rh = this.confirmed(room.sensorVid, 'rh');
+    return rh === undefined ? undefined : Math.round(Math.min(100, Math.max(0, rh)));
+  }
+
+  private roomBattery(room: RoomInfo): number | undefined {
+    const levels = [room.sensorVid, ...room.valves].map((v) => this.confirmed(v, 'bat')).filter((x): x is number => x !== undefined);
+    return levels.length ? Math.round(Math.min(...levels)) : undefined;
+  }
+
+  private roomLowBattery(room: RoomInfo): number {
+    const C = this.Characteristic;
+    const level = this.roomBattery(room);
+    return level !== undefined && level <= this.cfg.lowBatteryThreshold
+      ? C.StatusLowBattery.BATTERY_LEVEL_LOW
+      : C.StatusLowBattery.BATTERY_LEVEL_NORMAL;
+  }
+
   // ───────────────────────────── pomocnicze ─────────────────────────────
 
   private service(acc: PlatformAccessory, type: ServiceCtor, name: string, subtype?: string) {
@@ -531,6 +791,26 @@ export class PelloPlatform implements DynamicPlatformPlugin {
 }
 
 // ───────────────────────────── funkcje ─────────────────────────────
+
+/** Temperatura pokoju do zapisu: krok 0,1 °C, zakres sterownika 10–40 °C. */
+export function sanitizeRoomTemp(value: number): number {
+  if (!Number.isFinite(value)) throw new PelloError(`Nieprawidłowa temperatura: ${value}`);
+  const v = Math.min(ROOM_TEMP.max, Math.max(ROOM_TEMP.min, value));
+  return Math.round(v * 10) / 10;
+}
+
+/** Nazwa zgodna z wymaganiami HomeKit: litery, cyfry, spacje i podstawowa interpunkcja; zaczyna i kończy się literą/cyfrą. */
+export function homeKitName(name: string): string {
+  const cleaned = name
+    .replace(/[^\p{L}\p{N} '.,-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  return cleaned || 'Pokój';
+}
+
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
 
 function msg(e: unknown): string {
   if (e instanceof PelloError) return e.message;

@@ -7,8 +7,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { PelloClient, parseSyncValues, parseSetRegisterStatus, num } = require('../dist/client.js');
-const { sanitize } = require('../dist/platform.js');
+const { PelloClient, parseSyncValues, parseSetRegisterStatus, parseRegisters, num } = require('../dist/client.js');
+const { sanitize, sanitizeRoomTemp, homeKitName } = require('../dist/platform.js');
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 18181;
@@ -65,4 +65,38 @@ test('klient: odczyt, zapis, złe hasło', async () => {
 
   const off = new PelloClient({ host: '127.0.0.1:1', username: 'a', password: 'b', timeout: 1000 });
   await assert.rejects(off.readAll(), /Brak połączenia/);
+});
+
+test('parseRegisters: odpowiedź prawdziwego sterownika (wiele urządzeń, brak danych)', () => {
+  const xml = '<cmd status="ok"><device id="0"><reg vid="0" tid="tkot_value" v="71.33" min="-50.00" max="120.00"/>'
+    + '<reg vid="100" tid="t_norm" v="22.00" min="10.00" max="40.00"/><reg vid="4" tid="temp" v="20.92" min="0.00" max="0.00"/>'
+    + '<reg vid="5" tid="temp" status="outdated_data"/><reg vid="100" tid="name" v="%C5%81azienka"/></device></cmd>';
+  const r = parseRegisters(xml);
+  assert.equal(r.get('0@tkot_value'), '71.33');
+  assert.equal(r.get('100@t_norm'), '22.00');
+  assert.equal(r.get('4@temp'), '20.92');
+  assert.equal(r.has('5@temp'), false, 'brak aktualnych danych = brak wartości');
+  assert.equal(r.get('100@name'), 'Łazienka');
+});
+
+test('sanitizeRoomTemp i homeKitName', () => {
+  assert.equal(sanitizeRoomTemp(21.46), 21.5);
+  assert.equal(sanitizeRoomTemp(5), 10);
+  assert.equal(sanitizeRoomTemp(45), 40);
+  assert.throws(() => sanitizeRoomTemp(NaN));
+  assert.equal(homeKitName('Łazienka (góra)'), 'Łazienka góra');
+  assert.equal(homeKitName('  Pokój piętro – 2 '), 'Pokój piętro 2');
+  assert.equal(homeKitName('***'), 'Pokój');
+});
+
+test('klient: pokoje — odczyt wielu urządzeń i zapis do pokoju', async () => {
+  const c = new PelloClient({ host: `127.0.0.1:${PORT}`, username: 'test', password: 'test' });
+  const r = await c.readRegisters([[100, 'name'], [100, 't_norm'], [1, 'temp'], [21, 'vpos'], [5, 'temp']], 2);
+  assert.equal(r.get('100@name'), 'Pokój 1');
+  assert.equal(r.get('1@temp'), '21.43');
+  assert.equal(r.get('21@vpos'), '40');
+  assert.equal(r.has('5@temp'), false);
+  await c.writeRegister('t_norm', 22.5, 100);
+  assert.equal((await c.readRegisters([[100, 't_norm']])).get('100@t_norm'), '22.5');
+  await assert.rejects(c.readRegisters([[300, 'temp']]), /Nieprawidłowa/);
 });

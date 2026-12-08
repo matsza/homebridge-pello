@@ -16,12 +16,26 @@ Sprawdzone na: Ogniwo Pellet Kompakt 14, sterownik Pello 4.0 (oprogramowanie 1.1
 | **Alarm kotła** | czujnik „otwarty” przy dowolnym alarmie sterownika (drzwi, termik, pusty zasobnik…) | — |
 | **Temperatury kotła** | powrót, spaliny, zewnętrzna, za zaworem, bufor, podajnik — tylko podłączone czujniki | — |
 | **Tryb lato** (opcjonalnie) | — | przełącznik zima/lato |
+| **Pokoje** (głowice BERO) | temperatura z czujnika pokojowego (bez czujnika — z głowicy), wilgotność, czy grzeje (zawór otwarty), bateria głowicy i czujnika | temperatura ręczna 10–40 °C (komfortowa+), tryb Ogrzewanie (ręczny) / Auto (programator) |
 
 Apple Home nie pokazuje poziomu baterii na kafelku. Jeśli chcesz mieć „35%” na kafelku, włącz opcję **„Pokaż % pelletu na kafelku”** — pellet pojawi się jako czujnik wilgotności (jedyny typ, przy którym Home pokazuje % na kafelku); w ustawieniach kafelka w Home możesz wyłączyć jego pokazywanie w statusie.
 
+## Pokoje z głowicami BERO
+
+Jeśli do sterownika są podłączone głowice termostatyczne i czujniki pokojowe BERO, każdy pokój skonfigurowany w aplikacji eSterownik pojawia się w Home jako termostat (nazwa jak w sterowniku).
+
+- **Temperatura w pokoju** — z czujnika pokojowego; gdy pokój go nie ma, średnia z głowic (mierzą przy kaloryferze, więc zwykle trochę zawyżają).
+- **Temperatura zadana (tryb ręczny)** — sterownik ma w pokoju tylko trzy nastawy (obniżona / komfortowa / komfortowa+) i przełącza się między nimi wg programatora. Wtyczka używa **komfortowej+ jako temperatury ręcznej**: zmiana temperatury w Home (np. co 0,5 °C) zapisuje komfortową+ i przełącza na nią pokój — termostat w Home pokazuje wtedy tryb **Ogrzewanie**. Obniżona i komfortowa (należące do programatora) nie są zmieniane.
+- **Auto** — przełączenie termostatu w Home na Auto oddaje pokój programatorowi: wraca temperatura, która obowiązywała przed trybem ręcznym. Jeśli programator sam przełączy pokój (np. o pełnej godzinie), wtyczka zapisze to w logu Homebridge.
+- W harmonogramie programatora nie używaj komfortowej+ — wtedy pokój wyglądałby w Home jak w trybie ręcznym.
+- **Grzeje / bezczynny** — wg otwarcia zaworów głowic.
+- **Bateria** — najsłabsza z głowic i czujnika pokoju; ostrzeżenie poniżej progu (domyślnie 20%).
+
+Pokoje są odczytywane co 60 s (wszystkie urządzenia kilkoma zapytaniami).
+
 ## Bezpieczeństwo
 
-- Wtyczka zapisuje **wyłącznie** cztery rejestry: `kot_tzad` (nastawa kotła), `cwu_tzad` (nastawa CWU), `cwu_state` (tryb CWU), `zima_lato`. Nie dotyka trybu ręcznego, wyjść (podajnik, dmuchawa, pompy) ani parametrów spalania.
+- Wtyczka zapisuje **wyłącznie**: `kot_tzad` (nastawa kotła), `cwu_tzad` (nastawa CWU), `cwu_state` (tryb CWU), `zima_lato` oraz w pokojach `t_hi` (komfortowa+) i `temp_pre` (wybrana temperatura). Nie dotyka trybu ręcznego, wyjść (podajnik, dmuchawa, pompy) ani parametrów spalania.
 - Wartości są przycinane do zakresów podanych przez sterownik; przesuwanie suwaka w Home daje jeden zapis.
 - Gdy sterownik nie odpowiada, Home pokazuje „Brak odpowiedzi” zamiast starych wartości.
 - Odpowiedź sterownika zawiera hasła użytkowników (`auth_*`) — wtyczka je odrzuca i nie zapisuje w logach.
@@ -70,7 +84,10 @@ W panelu Homebridge: **Wtyczki → Pello (eSterownik) → Ustawienia**. Login i 
   "fuelAsHumidity": false,
   "showAlarmSensor": true,
   "showTemperatureSensors": true,
-  "showSummerSwitch": false
+  "showSummerSwitch": false,
+  "rooms": true,
+  "roomPollInterval": 60,
+  "lowBatteryThreshold": 20
 }
 ```
 
@@ -86,6 +103,9 @@ W panelu Homebridge: **Wtyczki → Pello (eSterownik) → Ustawienia**. Login i 
 | `showAlarmSensor` | true | czujnik „Alarm kotła” |
 | `showTemperatureSensors` | true | pozostałe temperatury |
 | `showSummerSwitch` | false | przełącznik „Tryb lato” |
+| `rooms` | true | pokoje z głowicami BERO jako termostaty |
+| `roomPollInterval` | 60 | odświeżanie pokoi co tyle sekund (min. 30) |
+| `lowBatteryThreshold` | 20 | próg słabej baterii głowic i czujników w % |
 
 ## Lokalne API sterownika Pello
 
@@ -95,9 +115,12 @@ Sterownik ma serwer WWW („pello WebServer”) z uwierzytelnianiem HTTP Basic:
 |---|---|
 | `GET /syncvalues.cgi` | wszystkie rejestry: `tid:wartość;tid:wartość;…` |
 | `GET /getregister.cgi?device=0&tkot_value&tcwu_value` | wybrane rejestry jako XML |
+| `GET /getregister.cgi?100@temp&1@temp&21@vpos` | rejestry wielu urządzeń naraz (`numer@rejestr`) |
 | `GET /setregister.cgi?device=0&kot_tzad=65` | zapis rejestru, odpowiedź XML ze `status="ok"` |
 | `GET /config/hardware.xml` | opis wszystkich rejestrów: nazwy, zakresy, uprawnienia |
 | `GET /info.cgi` | model, wersje oprogramowania |
+
+Numery urządzeń BERO: pokoje 100–119 (`name`, `temp`, `temp_pre`, `t_lo`, `t_norm`, `t_hi`), głowice 21–70 (`room_id`, `vpos`, `vtemp`, `bat`), czujnik pokojowy pokoju *n* (0–19) ma numer *n*+1 (`temp`, `rh`, `bat`). Zapis: `setregister.cgi?device=100&t_norm=22.5`.
 
 Stary protokół `?com=…` (z biblioteki opisanej na [forum eSterownik](https://esterownik.pl/forum/posty,1621/biblioteka-w-pythonie-do-obslugi-sterownika,1)) w Pello 4.0 nie działa.
 
