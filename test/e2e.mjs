@@ -212,7 +212,7 @@ try {
   await step('pokój: tryb Auto → powrót do temperatury sprzed trybu ręcznego (obniżona)', async () => {
     const q = find(T.Thermostat, 'Pokój 3');
     await hap('PUT', '/characteristics', { characteristics: [{ aid: q.aid, iid: q.iid(T.TgtHC), value: 3 }] });
-    await sleep(2500);
+    await sleep(4500); // zapis czeka w kolejce za odczytem pokoi (porcje po 10 rejestrów)
     const w = (await mockWrites()).filter((x) => x.vid === 102).map((x) => `${x.tid}=${x.value}`);
     assert.deepEqual(w, ['t_hi=20.5', 'temp_pre=3', 'temp_pre=1']);
     assert.equal((await read(q, T.TgtHC)).value, 3);

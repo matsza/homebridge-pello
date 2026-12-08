@@ -73,7 +73,8 @@ export class PelloClient {
    * `getregister.cgi?vid@tid&vid@tid…`. Zwraca mapę „vid@tid” → wartość; rejestry bez aktualnych
    * danych (np. czujnik bez baterii — status „outdated_data”) są pomijane.
    */
-  async readRegisters(keys: Array<[number, string]>, chunk = 40): Promise<Map<string, string>> {
+  // Sterownik Pello zwraca najwyżej 10 rejestrów na zapytanie — resztę pomija bez błędu.
+  async readRegisters(keys: Array<[number, string]>, chunk = 10): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     for (let i = 0; i < keys.length; i += chunk) {
       const part = keys.slice(i, i + chunk);

@@ -70,6 +70,7 @@ const server = http.createServer((req, res) => {
     const regs = [];
     for (const [k] of url.searchParams) {
       if (k === 'device') { dev = Number(url.searchParams.get('device')); continue; }
+      if (regs.length >= 10) break; // jak prawdziwy sterownik: najwyżej 10 rejestrów na zapytanie
       const [vid, tid] = resolve(k, dev);
       const v = getReg(vid, tid);
       regs.push(v === undefined ? `<reg vid="${vid}" tid="${tid}" status="outdated_data"/>` : `<reg vid="${vid}" tid="${tid}" v="${xmlEsc(encodeURIComponent(v))}"/>`);

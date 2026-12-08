@@ -100,3 +100,11 @@ test('klient: pokoje — odczyt wielu urządzeń i zapis do pokoju', async () =>
   assert.equal((await c.readRegisters([[100, 't_norm']])).get('100@t_norm'), '22.5');
   await assert.rejects(c.readRegisters([[300, 'temp']]), /Nieprawidłowa/);
 });
+
+test('klient: limit sterownika 10 rejestrów na zapytanie (porcje domyślne vs za duże)', async () => {
+  const c = new PelloClient({ host: `127.0.0.1:${PORT}`, username: 'test', password: 'test' });
+  const keys = [];
+  for (let v = 100; v <= 111; v++) keys.push([v, 'name']);
+  assert.equal((await c.readRegisters(keys, 40)).size, 10, 'za duża porcja — sterownik ucina do 10');
+  assert.equal((await c.readRegisters(keys)).size, 12, 'domyślne porcje po 10 — wszystko');
+});

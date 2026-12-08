@@ -69,6 +69,8 @@ export class PelloPlatform implements DynamicPlatformPlugin {
 
   /** Zapisy czekające na wysłanie (debounce suwaków w Home) i te, których sterownik jeszcze nie pokazał. Klucz „vid@tid”. */
   private readonly pending = new Map<string, { value: number; timer?: NodeJS.Timeout; until: number }>();
+  /** Rejestry zapisane, których świeży odczyt jeszcze tego nie potwierdził (ostatni odczyt może być nieaktualny). */
+  private readonly unconfirmed = new Set<string>();
 
   constructor(
     private readonly log: Logging,
@@ -196,6 +198,8 @@ export class PelloPlatform implements DynamicPlatformPlugin {
       this.rooms = rooms;
       if (rooms.length) {
         this.log.info(`Pokoje BERO: ${rooms.map((p) => `${p.name} (głowic: ${p.valves.length})`).join(', ')}`);
+      } else {
+        this.log.info(`Pokoje BERO: nie znaleziono skonfigurowanych pokoi (odczytano ${r.size} z ${keys.length} rejestrów).`);
       }
     } catch (e) {
       this.log.warn(`Nie udało się odczytać pokoi BERO: ${msg(e)}`);
@@ -348,16 +352,19 @@ export class PelloPlatform implements DynamicPlatformPlugin {
     const settle = () => {
       if (entry && this.pending.get(key) === entry) this.pending.delete(key);
     };
-    if (this.confirmed(vid, tid) === value) {
+    // Pomijamy zapis tylko, gdy sterownik już ma tę wartość i odczyt jest świeży (nie sprzed naszego poprzedniego zapisu).
+    if (this.confirmed(vid, tid) === value && !this.unconfirmed.has(key)) {
       settle();
       return;
     }
     try {
       await this.client!.writeRegister(tid, value, vid);
+      this.unconfirmed.add(key);
       this.log.info(`Ustawiono ${label}: ${value}`);
       // Potwierdzenie: odczyt po chwili; dopóki sterownik nie pokaże nowej wartości, trzymamy ją lokalnie.
       setTimeout(() => {
         void (vid === 0 ? this.poll() : this.pollRooms()).then(() => {
+          this.unconfirmed.delete(key);
           if (this.confirmed(vid, tid) === value) settle();
           this.refreshAll();
         });
